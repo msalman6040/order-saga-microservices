@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Order Saga Demo</title>
+  <style>
+    :root { --bg:#f6f7fb; --card:#fff; --line:#e3e6ee; --text:#1c2333; --muted:#6b7385; --ok:#16a34a; --bad:#dc2626; --warn:#d97706; --accent:#4f46e5; }
+    * { box-sizing: border-box; }
+    body { margin:0; background:var(--bg); color:var(--text); font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif; }
+    header { padding:18px 28px; background:#111827; color:#fff; }
+    header h1 { margin:0; font-size:18px; }
+    header p { margin:4px 0 0; color:#9ca3af; font-size:13px; }
+    main { display:grid; grid-template-columns: 360px 1fr 300px; gap:16px; padding:20px 28px; }
+    .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:16px; }
+    h2 { font-size:14px; margin:0 0 12px; }
+    label { display:block; font-size:12px; color:var(--muted); margin-bottom:10px; }
+    select, input { width:100%; padding:8px; border:1px solid var(--line); border-radius:8px; font:inherit; margin-top:4px; }
+    .product { display:grid; grid-template-columns:1fr 70px; gap:8px; align-items:center; padding:6px 0; border-top:1px solid var(--line); }
+    .product small { color:var(--muted); display:block; }
+    .product input { margin:0; }
+    button { width:100%; padding:10px; border:0; border-radius:8px; background:var(--accent); color:#fff; font-weight:600; cursor:pointer; margin-top:12px; }
+    .hint { font-size:12px; color:var(--muted); margin:10px 0 0; }
+    .msg { font-size:13px; margin-top:10px; min-height:18px; }
+    .err { color:var(--bad); }
+    .timeline { list-style:none; margin:0; padding:0; }
+    .timeline li { display:grid; grid-template-columns: 110px 1fr; gap:10px; padding:10px 0; border-top:1px solid var(--line); }
+    .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:600; background:#eef2ff; color:var(--accent); }
+    .badge.CONFIRMED { background:#dcfce7; color:var(--ok); }
+    .badge.REJECTED, .badge.CANCELLED { background:#fee2e2; color:var(--bad); }
+    .badge.REFUNDED { background:#fef3c7; color:var(--warn); }
+    .meta { color:var(--muted); font-size:12px; }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    td, th { padding:6px 4px; border-top:1px solid var(--line); text-align:left; }
+    th { color:var(--muted); font-weight:500; border-top:0; }
+    td.num, th.num { text-align:right; font-variant-numeric: tabular-nums; }
+    .orders li { cursor:pointer; }
+    @media (max-width: 1000px) { main { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+<header>
+  <h1>Order saga demo</h1>
+  <p>Order → Payment → Inventory over Kafka. Watch each order move through the saga, including automatic refunds.</p>
+</header>
+<main>
+  <section>
+    <form class="card" id="orderForm">
+      <h2>Place an order</h2>
+      <label>Customer
+        <select id="customer">
+          <option value="alice">alice</option>
+          <option value="bob">bob (low balance)</option>
+          <option value="carol">carol</option>
+        </select>
+      </label>
+      <div id="products"></div>
+      <button type="submit">Place order</button>
+      <p class="hint">Try: bob buying a keyboard (payment fails), or anyone buying a USB-C hub (sold out, so the payment is refunded).</p>
+      <p id="formMsg" class="msg"></p>
+    </form>
+  </section>
+
+  <section>
+    <div class="card">
+      <h2>Saga timeline <span id="orderStatus"></span></h2>
+      <p id="orderMeta" class="meta">Place an order to start.</p>
+      <ul id="timeline" class="timeline"></ul>
+    </div>
+    <div class="card">
+      <h2>Recent orders</h2>
+      <ul id="recent" class="timeline orders"></ul>
+    </div>
+  </section>
+
+  <section>
+    <div class="card">
+      <h2>Wallets <span class="meta">(payment-service)</span></h2>
+      <table><thead><tr><th>Customer</th><th class="num">Balance</th></tr></thead><tbody id="wallets"></tbody></table>
+    </div>
+    <div class="card">
+      <h2>Stock <span class="meta">(inventory-service)</span></h2>
+      <table><thead><tr><th>SKU</th><th class="num">Avail.</th><th class="num">Reserved</th></tr></thead><tbody id="stock"></tbody></table>
+    </div>
+  </section>
+</main>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
+const money = (v) => '$' + Number(v).toFixed(2);
+let currentOrder = null;
+const recent = [];
+
+async function getJson(path) {
+  const res = await fetch(path);
+  return res.ok ? res.json() : null;
+}
+
+async function loadProducts() {
+  const products = await getJson('/api/products') || [];
+  const box = $('products');
+  box.replaceChildren();
+  for (const p of products) {
+    const row = el('div', 'product');
+    const info = el('div', null, p.name);
+    info.append(el('small', null, p.sku + ' · ' + money(p.price)));
+    const qty = el('input');
+    qty.type = 'number'; qty.min = '0'; qty.max = '100'; qty.value = '0'; qty.dataset.sku = p.sku;
+    qty.setAttribute('aria-label', 'Quantity of ' + p.name);
+    row.append(info, qty);
+    box.append(row);
+  }
+}
+
+async function refreshSidebars() {
+  const [wallets, stock] = await Promise.all([getJson('/api/accounts'), getJson('/api/inventory')]);
+  const w = $('wallets'); w.replaceChildren();
+  for (const a of wallets || []) {
+    const tr = el('tr'); tr.append(el('td', null, a.customerId), el('td', 'num', money(a.balance))); w.append(tr);
+  }
+  const s = $('stock'); s.replaceChildren();
+  for (const p of stock || []) {
+    const tr = el('tr'); tr.append(el('td', null, p.sku), el('td', 'num', String(p.available)), el('td', 'num', String(p.reserved))); s.append(tr);
+  }
+}
+
+function renderOrder(order) {
+  const badge = el('span', 'badge ' + order.status, order.status);
+  $('orderStatus').replaceChildren(badge);
+  $('orderMeta').textContent = order.customerId + ' · ' + money(order.total) + ' · ' + order.id;
+  const list = $('timeline'); list.replaceChildren();
+  for (const step of order.timeline) {
+    const li = el('li');
+    li.append(el('span', 'badge ' + step.status, step.status), el('span', null, step.note));
+    list.append(li);
+  }
+}
+
+function renderRecent() {
+  const list = $('recent'); list.replaceChildren();
+  for (const o of recent) {
+    const li = el('li');
+    li.append(el('span', 'badge ' + o.status, o.status), el('span', null, o.customerId + ' · ' + money(o.total)));
+    li.addEventListener('click', () => { currentOrder = o.id; poll(); });
+    list.append(li);
+  }
+}
+
+async function poll() {
+  if (!currentOrder) return;
+  const order = await getJson('/api/orders/' + currentOrder);
+  if (!order) return;
+  renderOrder(order);
+  const i = recent.findIndex((o) => o.id === order.id);
+  if (i >= 0) recent[i] = order; else recent.unshift(order);
+  recent.splice(8);
+  renderRecent();
+}
+
+$('orderForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const lines = [...document.querySelectorAll('#products input')]
+    .map((i) => ({ sku: i.dataset.sku, quantity: Number(i.value) }))
+    .filter((l) => l.quantity > 0);
+  const msg = $('formMsg');
+  if (!lines.length) { msg.className = 'msg err'; msg.textContent = 'Choose at least one product.'; return; }
+  const res = await fetch('/api/orders', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ customerId: $('customer').value, lines }) });
+  const body = await res.json().catch(() => null);
+  if (res.status === 202) {
+    msg.className = 'msg'; msg.textContent = 'Order accepted. Following the saga…';
+    currentOrder = body.id; renderOrder(body); poll();
+  } else {
+    msg.className = 'msg err'; msg.textContent = (body && body.message) || ('Request failed: HTTP ' + res.status);
+  }
+});
+
+loadProducts();
+refreshSidebars();
+setInterval(poll, 700);
+setInterval(refreshSidebars, 1500);
+</script>
+</body>
+</html>
